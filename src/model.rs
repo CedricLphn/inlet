@@ -12,7 +12,7 @@ pub struct VideoFormatInfo {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppState {
     pub selected_device: Option<String>,
     pub selected_format: Option<(i32, i32, f64)>,
@@ -43,6 +43,13 @@ pub fn format_label(format: &VideoFormatInfo) -> String {
         text.trim_end_matches('0').trim_end_matches('.').to_string()
     };
     format!("{}×{} @ {} fps", format.width, format.height, fps)
+}
+
+/// Cheap heuristic for "this looks like a USB/UVC capture device or its
+/// paired USB audio interface" as opposed to a built-in camera or a phone.
+pub fn looks_like_capture_device(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("usb") || lower.contains("capture") || lower.contains("uvc")
 }
 
 #[cfg(test)]

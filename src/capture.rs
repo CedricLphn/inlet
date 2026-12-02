@@ -10,7 +10,7 @@ use objc2_app_kit::NSView;
 use objc2_av_foundation::{
     AVFrameRateRange, AVMediaTypeVideo, AVCaptureConnection, AVCaptureDevice,
     AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureDeviceTypeExternal,
-    AVCaptureDeviceTypeExternalUnknown, AVCaptureOutput, AVCaptureSession,
+    AVCaptureOutput, AVCaptureSession,
     AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVCaptureVideoPreviewLayer, AVLayerVideoGravityResizeAspect,
 };
@@ -110,10 +110,6 @@ impl CaptureEngine {
         attach_preview_layer(view, &self.preview_layer);
     }
 
-    pub fn preview_layer(&self) -> &AVCaptureVideoPreviewLayer {
-        &self.preview_layer
-    }
-
     pub fn frames(&self) -> u64 {
         self.frame_count.load(Ordering::Relaxed)
     }
@@ -194,6 +190,7 @@ pub fn list_video_devices() -> Vec<VideoDeviceInfo> {
 
 #[allow(deprecated)]
 fn is_external_device(device: &AVCaptureDevice) -> bool {
+    use objc2_av_foundation::AVCaptureDeviceTypeExternalUnknown;
     let device_type = unsafe { device.deviceType() };
     unsafe {
         device_type.isEqualToString(AVCaptureDeviceTypeExternal)
