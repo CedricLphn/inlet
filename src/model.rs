@@ -49,7 +49,35 @@ pub fn format_label(format: &VideoFormatInfo) -> String {
 /// paired USB audio interface" as opposed to a built-in camera or a phone.
 pub fn looks_like_capture_device(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.contains("usb") || lower.contains("capture") || lower.contains("uvc")
+    [
+        "usb", "capture", "uvc", "ugreen", "hdmi", "elgato", "avermedia", "magewell",
+        "cam link", "camlink",
+    ]
+    .iter()
+    .any(|token| lower.contains(token))
+}
+
+/// Finds the advertised entry matching the format AVFoundation actually
+/// negotiated, within one frame per second. Prefers the closest fps.
+pub fn closest_format_index(
+    formats: &[VideoFormatInfo],
+    width: i32,
+    height: i32,
+    fps: f64,
+) -> Option<usize> {
+    formats
+        .iter()
+        .enumerate()
+        .filter(|(_, format)| {
+            format.width == width && format.height == height && (format.fps - fps).abs() <= 1.0
+        })
+        .min_by(|(_, a), (_, b)| {
+            (a.fps - fps)
+                .abs()
+                .partial_cmp(&(b.fps - fps).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(index, _)| index)
 }
 
 #[cfg(test)]
@@ -100,5 +128,26 @@ mod tests {
     #[test]
     fn format_label_keeps_fractional_fps() {
         assert_eq!(format_label(&fmt(1920, 1080, 59.94)), "1920×1080 @ 59.94 fps");
+    }
+
+    #[test]
+    fn closest_format_matches_negotiated_rate() {
+        let formats = vec![fmt(1920, 1080, 60.0), fmt(1920, 1080, 30.0)];
+
+        assert_eq!(closest_format_index(&formats, 1920, 1080, 30.0), Some(1));
+        assert_eq!(closest_format_index(&formats, 1920, 1080, 59.94), Some(0));
+    }
+
+    #[test]
+    fn closest_format_rejects_other_resolutions() {
+        let formats = vec![fmt(1920, 1080, 60.0)];
+
+        assert_eq!(closest_format_index(&formats, 1280, 720, 60.0), None);
+    }
+
+    #[test]
+    fn ugreen_name_is_recognized_as_capture_device() {
+        assert!(looks_like_capture_device("UGREEN-25854"));
+        assert!(!looks_like_capture_device("MacBook Pro Microphone"));
     }
 }

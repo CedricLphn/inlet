@@ -43,9 +43,11 @@ struct UiState {
     audio_devices: Vec<AudioDeviceInfo>,
     selected_device: Option<String>,
     selected_format: usize,
+    active_format: Option<VideoFormatInfo>,
     selected_audio: Option<String>,
     preferred_format: Option<(i32, i32, f64)>,
     muted: bool,
+    last_error: Option<String>,
     last_frames: u64,
     last_frames_at: Instant,
     prefs: UserDefaultsStore,
@@ -238,9 +240,11 @@ fn install(app: &NSApplication, target: &AnyObject, mtm: MainThreadMarker) {
             audio_devices: Vec::new(),
             selected_device: saved.selected_device,
             selected_format: 0,
+            active_format: None,
             selected_audio: saved.selected_audio,
             preferred_format: saved.selected_format,
             muted: saved.muted,
+            last_error: None,
             last_frames: 0,
             last_frames_at: Instant::now(),
             prefs: prefs_store,
@@ -277,7 +281,8 @@ fn install(app: &NSApplication, target: &AnyObject, mtm: MainThreadMarker) {
     window.makeKeyAndOrderFront(None);
 
     TARGET.store(target as *const AnyObject as *mut AnyObject, Ordering::Relaxed);
-    with_state(|state| refresh(state, target));
+    // Ask for permissions first; the completion handler refreshes once the
+    // user has answered, so we never start a session before the TCC grant.
     request_permissions();
 }
 
@@ -303,6 +308,11 @@ fn request_permissions() {
             AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler);
         }
     }
+}
+
+fn audio_permission_denied() -> bool {
+    let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(AVMediaTypeAudio.unwrap()) };
+    status == AVAuthorizationStatus::Denied || status == AVAuthorizationStatus::Restricted
 }
 
 fn rebuild_source_ui(state: &mut UiState, target: &AnyObject) {
@@ -407,13 +417,13 @@ fn open_video(state: &mut UiState, device_id: &str, target: &AnyObject) {
     let previous_format = state.formats.get(state.selected_format).cloned();
     state.engine = None;
     state.formats.clear();
+    state.active_format = None;
 
     match CaptureEngine::open(device_id) {
         Ok(mut engine) => {
             state.formats = engine.formats().iter().map(|entry| entry.info.clone()).collect();
-            engine.attach_to_view(&state.preview_view);
 
-            let index = state
+            let requested = state
                 .preferred_format
                 .and_then(|format| {
                     state.formats.iter().position(|candidate| {
@@ -427,28 +437,55 @@ fn open_video(state: &mut UiState, device_id: &str, target: &AnyObject) {
                 })
                 .unwrap_or_else(|| best_index(&state.formats));
 
+            let mut format_error = None;
             if !state.formats.is_empty() {
-                let _ = engine.set_format(index);
+                if let Err(error) = engine.set_format(requested) {
+                    format_error = Some(format!("Format error: {error}"));
+                }
             }
+
+            // Trust what the device actually negotiated, not what we asked.
+            let active = engine.active_format();
+            let index = model::closest_format_index(
+                &state.formats,
+                active.width,
+                active.height,
+                active.fps,
+            )
+            .unwrap_or(requested);
+
             state.selected_format = index;
-            state.preferred_format = state
-                .formats
-                .get(index)
-                .map(|format| (format.width, format.height, format.fps));
+            state.active_format = Some(active.clone());
+            state.preferred_format = Some((active.width, active.height, active.fps));
             state.selected_device = Some(device_id.to_string());
+            state.last_error = format_error;
+            engine.attach_to_view(&state.preview_view);
+
+            let frames = engine.frames();
             state.engine = Some(engine);
-            state.last_frames = 0;
+            state.last_frames = frames;
             state.last_frames_at = Instant::now();
+
+            if let Some(error) = &state.last_error {
+                state
+                    .bar
+                    .status_label
+                    .setStringValue(&NSString::from_str(error));
+            }
 
             rebuild_format_ui(state, target);
             maybe_open_audio(state, target);
             save_prefs(state);
         }
         Err(error) => {
-            state.selected_device = None;
-            state.bar.status_label.setStringValue(&NSString::from_str(&format!(
-                "Cannot open capture device: {error}"
-            )));
+            let message = format!("Cannot open capture device: {error}");
+            state.selected_device = Some(device_id.to_string());
+            state.last_error = Some(message.clone());
+            state
+                .bar
+                .status_label
+                .setStringValue(&NSString::from_str(&message));
+            clear_preview(state);
         }
     }
 
@@ -456,25 +493,30 @@ fn open_video(state: &mut UiState, device_id: &str, target: &AnyObject) {
 }
 
 fn choose_audio(state: &UiState, video_name: &str) -> Option<String> {
-    let video_tokens: Vec<String> = video_name
-        .split_whitespace()
-        .map(|token| token.to_lowercase())
-        .filter(|token| token.len() > 3 && token != "video")
-        .collect();
+    let video = video_name.trim().to_lowercase();
 
+    // The UGREEN card exposes the exact same name for its video and audio
+    // interfaces. Prefer that pairing, then any obvious capture interface.
     state
         .audio_devices
         .iter()
         .find(|device| {
-            let name = device.name.to_lowercase();
-            looks_like_capture_device(&name)
-                || video_tokens.iter().any(|token| name.contains(token))
+            let audio = device.name.trim().to_lowercase();
+            !video.is_empty() && (audio == video || audio.contains(&video) || video.contains(&audio))
         })
-        .or_else(|| state.audio_devices.first())
+        .or_else(|| {
+            state
+                .audio_devices
+                .iter()
+                .find(|device| looks_like_capture_device(&device.name))
+        })
         .map(|device| device.id.clone())
 }
 
 fn maybe_open_audio(state: &mut UiState, target: &AnyObject) {
+    if state.audio_engine.is_some() {
+        return;
+    }
     let Some(device_id) = state.selected_device.clone() else {
         return;
     };
@@ -484,10 +526,6 @@ fn maybe_open_audio(state: &mut UiState, target: &AnyObject) {
         .find(|device| device.unique_id == device_id)
         .map(|device| device.name.clone())
         .unwrap_or_default();
-
-    if !looks_like_capture_device(&video_name) || state.audio_engine.is_some() {
-        return;
-    }
 
     if let Some(saved) = state.selected_audio.clone() {
         if state.audio_devices.iter().any(|device| device.id == saved) {
@@ -512,10 +550,17 @@ fn open_audio(state: &mut UiState, audio_id: &str, _target: &AnyObject) {
         }
         Err(error) => {
             state.selected_audio = None;
+            let message = if audio_permission_denied() {
+                "Microphone access denied — enable it in Settings › Privacy & Security › Microphone."
+                    .to_string()
+            } else {
+                format!("Audio error: {error}")
+            };
+            state.last_error = Some(message.clone());
             state
                 .bar
                 .status_label
-                .setStringValue(&NSString::from_str(&format!("Audio error: {error}")));
+                .setStringValue(&NSString::from_str(&message));
         }
     }
     save_prefs(state);
@@ -535,75 +580,125 @@ fn save_prefs(state: &UiState) {
     prefs::save(&state.prefs, &app_state);
 }
 
+fn clear_preview(state: &UiState) {
+    state.preview_view.setLayer(None);
+    state.preview_view.setWantsLayer(true);
+}
+
+#[derive(Debug, PartialEq)]
+enum DeviceDecision {
+    Open(String),
+    Missing,
+    Nothing,
+}
+
+/// Keeps a vanished selection as "missing" instead of silently falling back
+/// to another camera (which used to open the built-in webcam on unplug).
+fn decide_device(selected: Option<&str>, devices: &[VideoDeviceInfo]) -> DeviceDecision {
+    match selected {
+        Some(id) if devices.iter().any(|device| device.unique_id == id) => {
+            DeviceDecision::Open(id.to_string())
+        }
+        Some(_) => DeviceDecision::Missing,
+        None => devices
+            .iter()
+            .find(|device| looks_like_capture_device(&device.name))
+            .map(|device| DeviceDecision::Open(device.unique_id.clone()))
+            .unwrap_or(DeviceDecision::Nothing),
+    }
+}
+
 fn refresh(state: &mut UiState, target: &AnyObject) {
     state.devices = capture::list_video_devices();
     state.audio_devices = audio::list_audio_inputs();
 
-    if state.selected_device.is_none() {
-        if let Ok(wanted) = std::env::var("CAPTUREVIEW_DEVICE") {
-            state.selected_device = state
-                .devices
-                .iter()
-                .find(|device| {
-                    device.name.to_lowercase().contains(&wanted.to_lowercase())
-                        || device.unique_id == wanted
-                })
-                .map(|device| device.unique_id.clone());
+    if let Ok(wanted) = std::env::var("CAPTUREVIEW_DEVICE") {
+        if let Some(device) = state.devices.iter().find(|device| {
+            device.name.to_lowercase().contains(&wanted.to_lowercase())
+                || device.unique_id == wanted
+        }) {
+            state.selected_device = Some(device.unique_id.clone());
         }
     }
 
     rebuild_source_ui(state, target);
     rebuild_audio_ui(state, target);
 
-    if state.devices.is_empty() {
-        state.engine = None;
-        state.audio_engine = None;
-        state.selected_device = None;
-        state
-            .bar
-            .status_label
-            .setStringValue(&NSString::from_str(&no_device_message()));
-        state.window.setTitle(&NSString::from_str("CaptureView"));
-        rebuild_format_ui(state, target);
-        return;
-    }
-
-    let still_available = state
-        .selected_device
-        .as_ref()
-        .map(|selected| state.devices.iter().any(|device| &device.unique_id == selected))
-        .unwrap_or(false);
-
-    let device_id = if still_available {
-        state.selected_device.clone().unwrap()
-    } else {
-        state.devices[0].unique_id.clone()
-    };
-
-    let already_open = state.devices.iter().any(|device| {
-        Some(&device.unique_id) == state.selected_device.as_ref()
-    }) && state.engine.is_some();
-
-    if !already_open {
-        open_video(state, &device_id, target);
+    match decide_device(state.selected_device.as_deref(), &state.devices) {
+        DeviceDecision::Open(device_id) => {
+            let already_open = state.engine.is_some()
+                && state.selected_device.as_deref() == Some(device_id.as_str());
+            if !already_open {
+                open_video(state, &device_id, target);
+            }
+        }
+        DeviceDecision::Missing => {
+            state.engine = None;
+            state.audio_engine = None;
+            state.formats.clear();
+            state.selected_format = 0;
+            state.active_format = None;
+            state.last_error = None;
+            clear_preview(state);
+            let message = "No signal — capture card disconnected";
+            state
+                .bar
+                .status_label
+                .setStringValue(&NSString::from_str(message));
+            state.window.setTitle(&NSString::from_str("CaptureView"));
+            rebuild_format_ui(state, target);
+        }
+        DeviceDecision::Nothing => {
+            state.engine = None;
+            state.audio_engine = None;
+            state.formats.clear();
+            state.selected_format = 0;
+            state.active_format = None;
+            clear_preview(state);
+            let message = if state.devices.is_empty() {
+                no_device_message()
+            } else {
+                "Select a source in the Source menu.".to_string()
+            };
+            state
+                .bar
+                .status_label
+                .setStringValue(&NSString::from_str(&message));
+            rebuild_format_ui(state, target);
+        }
     }
 }
 
 fn tick(state: &mut UiState) {
-    let status = if let Some(engine) = state.engine.as_ref() {
+    if state.last_error.is_some() {
+        return;
+    }
+
+    let sample = state
+        .engine
+        .as_ref()
+        .map(|engine| (engine.frames(), engine.active_format()));
+
+    let status = if let Some((frames, active)) = sample {
         let now = Instant::now();
-        let frames = engine.frames();
         let elapsed = now.duration_since(state.last_frames_at).as_secs_f64();
 
         if frames > state.last_frames {
             let fps = (frames - state.last_frames) as f64 / elapsed.max(0.001);
             state.last_frames = frames;
             state.last_frames_at = now;
-            let format = state
-                .formats
-                .get(state.selected_format)
-                .map(model::format_label)
-                .unwrap_or_else(|| "Streaming".to_string());
+            if active.fps > 0.0 {
+                if let Some(index) = model::closest_format_index(
+                    &state.formats,
+                    active.width,
+                    active.height,
+                    active.fps,
+                ) {
+                    state.selected_format = index;
+                }
+                state.active_format = Some(active.clone());
+            }
+            let format = model::format_label(&active);
             format!("{format} · {fps:.0} fps")
         } else if elapsed >= 1.0 {
             "No signal".to_string()
@@ -680,25 +775,46 @@ define_class!(
                 if state.formats.get(index).is_none() {
                     return;
                 }
+
+                let mut applied = index;
+                let mut active_info = None;
                 if let Some(engine) = state.engine.as_mut() {
                     if let Err(error) = engine.set_format(index) {
+                        let message = format!("Format error: {error}");
+                        state.last_error = Some(message.clone());
                         state
                             .bar
                             .status_label
-                            .setStringValue(&NSString::from_str(&format!("Format error: {error}")));
+                            .setStringValue(&NSString::from_str(&message));
                         return;
                     }
+                    let active = engine.active_format();
+                    applied = model::closest_format_index(
+                        &state.formats,
+                        active.width,
+                        active.height,
+                        active.fps,
+                    )
+                    .unwrap_or(index);
+                    active_info = Some(active);
+                    state.last_frames = engine.frames();
                 }
-                state.selected_format = index;
+
+                state.selected_format = applied;
+                state.active_format = active_info;
                 state.preferred_format = state
                     .formats
-                    .get(index)
+                    .get(applied)
                     .map(|format| (format.width, format.height, format.fps));
-                state.last_frames = 0;
+                state.last_error = None;
                 state.last_frames_at = Instant::now();
+                state
+                    .bar
+                    .format_popup
+                    .selectItemAtIndex(applied as isize);
                 for item_index in 0..state.format_menu.numberOfItems() {
                     if let Some(item) = state.format_menu.itemAtIndex(item_index) {
-                        item.setState(if item_index == index as isize {
+                        item.setState(if item_index == applied as isize {
                             objc2_app_kit::NSControlStateValueOn
                         } else {
                             objc2_app_kit::NSControlStateValueOff
@@ -768,6 +884,7 @@ impl AppDelegate {
     }
 }
 
+#[allow(deprecated)]
 pub fn run() {
     let mtm = MainThreadMarker::new().expect("CaptureView must run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -777,6 +894,60 @@ pub fn run() {
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     std::mem::forget(delegate);
 
-    app.activate();
+    // `activate()` is macOS 14+; keep the 10.x method so the declared
+    // macOS 12 minimum actually launches.
+    app.activateIgnoringOtherApps(true);
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str, name: &str) -> VideoDeviceInfo {
+        VideoDeviceInfo {
+            unique_id: id.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn missing_selection_stays_missing_instead_of_falling_back() {
+        let devices = vec![device("facetime", "FaceTime HD Camera")];
+
+        assert_eq!(
+            decide_device(Some("ugreen"), &devices),
+            DeviceDecision::Missing
+        );
+    }
+
+    #[test]
+    fn present_selection_is_reopened() {
+        let devices = vec![device("ugreen", "UGREEN-25854")];
+
+        assert_eq!(
+            decide_device(Some("ugreen"), &devices),
+            DeviceDecision::Open("ugreen".to_string())
+        );
+    }
+
+    #[test]
+    fn first_launch_prefers_a_capture_card_over_a_webcam() {
+        let devices = vec![
+            device("facetime", "FaceTime HD Camera"),
+            device("ugreen", "UGREEN-25854"),
+        ];
+
+        assert_eq!(
+            decide_device(None, &devices),
+            DeviceDecision::Open("ugreen".to_string())
+        );
+    }
+
+    #[test]
+    fn first_launch_does_not_auto_open_the_webcam() {
+        let devices = vec![device("facetime", "FaceTime HD Camera")];
+
+        assert_eq!(decide_device(None, &devices), DeviceDecision::Nothing);
+    }
 }

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -9,21 +8,27 @@ use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
 use objc2_app_kit::NSView;
 use objc2_av_foundation::{
     AVFrameRateRange, AVMediaTypeVideo, AVCaptureConnection, AVCaptureDevice,
-    AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureDeviceTypeExternal,
-    AVCaptureOutput, AVCaptureSession,
+    AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureOutput, AVCaptureSession,
     AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVCaptureVideoPreviewLayer, AVLayerVideoGravityResizeAspect,
 };
-use objc2_core_media::{CMVideoFormatDescriptionGetDimensions, CMSampleBuffer, CMTime, CMTimeFlags};
+#[allow(deprecated)]
+use objc2_av_foundation::AVCaptureDeviceTypeExternalUnknown;
+use objc2_core_media::{CMVideoFormatDescriptionGetDimensions, CMSampleBuffer, CMTime};
 use objc2_foundation::NSObject;
 use objc2_foundation::NSObjectProtocol;
 
-use crate::model::{best_format, VideoDeviceInfo, VideoFormatInfo};
+use crate::model::{VideoDeviceInfo, VideoFormatInfo};
 use crate::preview_view::attach_preview_layer;
+
+const FOURCC_MJPG: u32 = 0x4D4A5047; // 'MJPG'
+const FOURCC_JPEG: u32 = 0x6A706567; // 'jpeg'
 
 pub struct FormatEntry {
     pub info: VideoFormatInfo,
     pub format: Retained<AVCaptureDeviceFormat>,
+    min_duration: CMTime,
+    compressed: bool,
 }
 
 pub struct CaptureEngine {
@@ -64,29 +69,26 @@ impl CaptureEngine {
             session.beginConfiguration();
         }
         if !unsafe { session.canAddInput(&input) } {
+            unsafe { session.commitConfiguration() };
             return Err("the capture session refused the video input".to_string());
         }
         unsafe {
             session.addInput(&input);
         }
         if !unsafe { session.canAddOutput(&output) } {
+            unsafe { session.commitConfiguration() };
             return Err("the capture session refused the video output".to_string());
         }
         unsafe {
             session.addOutput(&output);
-        }
-        unsafe {
             session.commitConfiguration();
         }
 
         let formats = list_formats(&device);
-        if let Some(best) = best_format(&formats.iter().map(|f| f.info.clone()).collect::<Vec<_>>()) {
-            if let Some(entry) = formats
-                .iter()
-                .find(|entry| entry.info == best)
-            {
-                apply_format(&device, &entry.format, best.fps);
-            }
+        // Apply the best advertised mode up front; the app reads the actual
+        // negotiated format back so the UI never lies about what is running.
+        if let Some(best) = formats.first() {
+            let _ = apply_format(&device, best);
         }
 
         let preview_layer = unsafe { AVCaptureVideoPreviewLayer::layerWithSession(&session) };
@@ -123,18 +125,26 @@ impl CaptureEngine {
             .formats
             .get(index)
             .ok_or_else(|| format!("format index {index} out of range"))?;
+        apply_format(&self.device, entry)
+    }
 
-        unsafe {
-            self.device
-                .lockForConfiguration()
-                .map_err(|error| error.localizedDescription().to_string())?;
-            self.device.setActiveFormat(&entry.format);
-            self.device
-                .setActiveVideoMinFrameDuration(frame_duration(entry.info.fps));
-            self.device.unlockForConfiguration();
+    /// Reads back the format AVFoundation actually negotiated, so the UI can
+    /// show reality (e.g. 30 fps on a USB 2.0 hub) instead of the request.
+    pub fn active_format(&self) -> VideoFormatInfo {
+        let format = unsafe { self.device.activeFormat() };
+        let description = unsafe { format.formatDescription() };
+        let dimensions = unsafe { CMVideoFormatDescriptionGetDimensions(&description) };
+        let duration = unsafe { self.device.activeVideoMinFrameDuration() };
+        let fps = fps_from_duration(duration)
+            .or_else(|| self.formats.first().map(|entry| entry.info.fps))
+            .unwrap_or(0.0);
+
+        VideoFormatInfo {
+            width: dimensions.width,
+            height: dimensions.height,
+            fps,
+            description: format!("{}×{}", dimensions.width, dimensions.height),
         }
-
-        Ok(())
     }
 }
 
@@ -146,14 +156,71 @@ impl Drop for CaptureEngine {
     }
 }
 
-fn frame_duration(fps: f64) -> CMTime {
-    let timescale = if fps > 0.0 { fps.round() as i32 } else { 30 };
-    CMTime {
-        value: 1,
-        timescale: timescale.max(1),
-        flags: CMTimeFlags::Valid,
-        epoch: 0,
+fn apply_format(device: &AVCaptureDevice, entry: &FormatEntry) -> Result<(), String> {
+    unsafe {
+        device
+            .lockForConfiguration()
+            .map_err(|error| error.localizedDescription().to_string())?;
+        device.setActiveFormat(&entry.format);
+        // Exact duration as advertised by the device (1001/60000 for 59.94),
+        // never a rounded 1/60 which AVFoundation rejects.
+        device.setActiveVideoMinFrameDuration(entry.min_duration);
+        device.unlockForConfiguration();
     }
+    Ok(())
+}
+
+pub fn fps_from_duration(duration: CMTime) -> Option<f64> {
+    if duration.value != 0 && duration.timescale != 0 {
+        Some(f64::from(duration.timescale) / duration.value as f64)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RateRange {
+    min_fps: f64,
+    max_fps: f64,
+    min_duration: CMTime,
+    max_duration: CMTime,
+}
+
+/// Expands the advertised frame-rate ranges into selectable options. Each
+/// option carries the exact CMTime advertised for that rate.
+fn pick_rate_options(ranges: &[RateRange]) -> Vec<(f64, CMTime)> {
+    let mut options: Vec<(f64, CMTime)> = Vec::new();
+    for range in ranges {
+        for (fps, duration) in [
+            (range.max_fps, range.min_duration),
+            (range.min_fps, range.max_duration),
+        ] {
+            if fps <= 0.0 || options.iter().any(|(seen, _)| (seen - fps).abs() < 0.01) {
+                continue;
+            }
+            options.push((fps, duration));
+        }
+    }
+    options
+}
+
+#[derive(Clone, Copy)]
+struct FormatChoice {
+    fps: f64,
+    compressed: bool,
+}
+
+/// When two entries describe the same resolution and frame rate, prefer the
+/// compressed one: on USB 2.0 an uncompressed 1080p60 stream does not fit.
+fn prefer_candidate(current: FormatChoice, candidate: FormatChoice) -> bool {
+    if candidate.fps > current.fps + 0.01 {
+        return true;
+    }
+    (candidate.fps - current.fps).abs() <= 0.01 && candidate.compressed && !current.compressed
+}
+
+fn is_compressed(sub_type: u32) -> bool {
+    sub_type == FOURCC_MJPG || sub_type == FOURCC_JPEG
 }
 
 #[allow(deprecated)]
@@ -190,12 +257,8 @@ pub fn list_video_devices() -> Vec<VideoDeviceInfo> {
 
 #[allow(deprecated)]
 fn is_external_device(device: &AVCaptureDevice) -> bool {
-    use objc2_av_foundation::AVCaptureDeviceTypeExternalUnknown;
     let device_type = unsafe { device.deviceType() };
-    unsafe {
-        device_type.isEqualToString(AVCaptureDeviceTypeExternal)
-            || device_type.isEqualToString(AVCaptureDeviceTypeExternalUnknown)
-    }
+    unsafe { device_type.isEqualToString(AVCaptureDeviceTypeExternalUnknown) }
 }
 
 fn is_probably_external(name: &str) -> bool {
@@ -214,7 +277,7 @@ pub fn find_video_device(unique_id: &str) -> Option<Retained<AVCaptureDevice>> {
 }
 
 pub fn list_formats(device: &AVCaptureDevice) -> Vec<FormatEntry> {
-    let mut by_dimensions: HashMap<(i32, i32), FormatEntry> = HashMap::new();
+    let mut entries: Vec<FormatEntry> = Vec::new();
 
     for format in unsafe { device.formats() }.iter() {
         let description = unsafe { format.formatDescription() };
@@ -222,54 +285,76 @@ pub fn list_formats(device: &AVCaptureDevice) -> Vec<FormatEntry> {
         if dimensions.width < 320 || dimensions.height < 240 {
             continue;
         }
+        let compressed = is_compressed(unsafe { description.media_sub_type() });
 
-        let max_fps = unsafe { format.videoSupportedFrameRateRanges() }
+        let ranges: Vec<RateRange> = unsafe { format.videoSupportedFrameRateRanges() }
             .iter()
-            .map(|range: Retained<AVFrameRateRange>| unsafe { range.maxFrameRate() })
-            .fold(0.0_f64, f64::max);
-        if max_fps <= 0.0 {
-            continue;
-        }
+            .filter_map(|range: Retained<AVFrameRateRange>| {
+                let min_fps = unsafe { range.minFrameRate() };
+                let max_fps = unsafe { range.maxFrameRate() };
+                (max_fps > 0.0).then(|| RateRange {
+                    min_fps,
+                    max_fps,
+                    min_duration: unsafe { range.minFrameDuration() },
+                    max_duration: unsafe { range.maxFrameDuration() },
+                })
+            })
+            .collect();
 
-        let info = VideoFormatInfo {
-            width: dimensions.width,
-            height: dimensions.height,
-            fps: max_fps,
-            description: format!("{}×{}", dimensions.width, dimensions.height),
-        };
+        for (fps, min_duration) in pick_rate_options(&ranges) {
+            let candidate = FormatChoice { fps, compressed };
+            let existing = entries.iter().position(|entry| {
+                entry.info.width == dimensions.width
+                    && entry.info.height == dimensions.height
+                    && (entry.info.fps - fps).abs() < 0.01
+            });
 
-        match by_dimensions.get(&(dimensions.width, dimensions.height)) {
-            Some(existing) if existing.info.fps >= max_fps => {}
-            _ => {
-                by_dimensions.insert(
-                    (dimensions.width, dimensions.height),
-                    FormatEntry {
-                        info,
-                        format: format.clone(),
+            match existing {
+                Some(index) => {
+                    let current = FormatChoice {
+                        fps: entries[index].info.fps,
+                        compressed: entries[index].compressed,
+                    };
+                    if prefer_candidate(current, candidate) {
+                        entries[index] = FormatEntry {
+                            info: VideoFormatInfo {
+                                width: dimensions.width,
+                                height: dimensions.height,
+                                fps,
+                                description: format!(
+                                    "{}×{}",
+                                    dimensions.width, dimensions.height
+                                ),
+                            },
+                            format: format.clone(),
+                            min_duration,
+                            compressed,
+                        };
+                    }
+                }
+                None => entries.push(FormatEntry {
+                    info: VideoFormatInfo {
+                        width: dimensions.width,
+                        height: dimensions.height,
+                        fps,
+                        description: format!("{}×{}", dimensions.width, dimensions.height),
                     },
-                );
+                    format: format.clone(),
+                    min_duration,
+                    compressed,
+                }),
             }
         }
     }
 
-    let mut formats: Vec<FormatEntry> = by_dimensions.into_values().collect();
-    formats.sort_by(|a, b| {
+    entries.sort_by(|a, b| {
         b.info
             .width
             .cmp(&a.info.width)
             .then(b.info.height.cmp(&a.info.height))
+            .then(b.info.fps.partial_cmp(&a.info.fps).unwrap_or(std::cmp::Ordering::Equal))
     });
-    formats
-}
-
-fn apply_format(device: &AVCaptureDevice, format: &AVCaptureDeviceFormat, fps: f64) {
-    unsafe {
-        if device.lockForConfiguration().is_ok() {
-            device.setActiveFormat(format);
-            device.setActiveVideoMinFrameDuration(frame_duration(fps));
-            device.unlockForConfiguration();
-        }
-    }
+    entries
 }
 
 struct FrameCounterIvars {
@@ -302,5 +387,94 @@ impl FrameCounter {
         let this = Self::alloc();
         let this = this.set_ivars(FrameCounterIvars { count });
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_media::CMTimeFlags;
+
+    fn time(value: i64, timescale: i32) -> CMTime {
+        CMTime {
+            value,
+            timescale,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        }
+    }
+
+    #[test]
+    fn fractional_frame_rate_keeps_the_advertised_duration() {
+        let ranges = [RateRange {
+            min_fps: 59.94,
+            max_fps: 59.94,
+            min_duration: time(1001, 60_000),
+            max_duration: time(1001, 60_000),
+        }];
+
+        let options = pick_rate_options(&ranges);
+
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].0, 59.94);
+        let duration = options[0].1;
+        let value = duration.value;
+        let timescale = duration.timescale;
+        assert_eq!(value, 1001);
+        assert_eq!(timescale, 60_000);
+    }
+
+    #[test]
+    fn range_exposes_both_min_and_max_rates() {
+        let ranges = [RateRange {
+            min_fps: 30.0,
+            max_fps: 60.0,
+            min_duration: time(1001, 60_000),
+            max_duration: time(1, 30),
+        }];
+
+        let options = pick_rate_options(&ranges);
+
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].0, 60.0);
+        assert_eq!(options[1].0, 30.0);
+        let duration = options[1].1;
+        let timescale = duration.timescale;
+        assert_eq!(timescale, 30);
+    }
+
+    #[test]
+    fn fps_from_duration_reads_fractional_rates() {
+        let fps = fps_from_duration(time(1001, 60_000)).unwrap();
+        assert!((fps - 59.94).abs() < 0.001);
+    }
+
+    #[test]
+    fn compressed_format_wins_a_tie_on_frame_rate() {
+        let uncompressed = FormatChoice {
+            fps: 60.0,
+            compressed: false,
+        };
+        let mjpeg = FormatChoice {
+            fps: 60.0,
+            compressed: true,
+        };
+
+        assert!(prefer_candidate(uncompressed, mjpeg));
+        assert!(!prefer_candidate(mjpeg, uncompressed));
+    }
+
+    #[test]
+    fn higher_frame_rate_wins_over_compression() {
+        let mjpeg = FormatChoice {
+            fps: 30.0,
+            compressed: true,
+        };
+        let uncompressed = FormatChoice {
+            fps: 60.0,
+            compressed: false,
+        };
+
+        assert!(prefer_candidate(mjpeg, uncompressed));
     }
 }
