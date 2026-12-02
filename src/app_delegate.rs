@@ -5,11 +5,11 @@ use std::time::Instant;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{
-    define_class, msg_send, sel, MainThreadMarker, MainThreadOnly,
+    define_class, msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationDelegate, NSBackingStoreType, NSButton, NSMenu, NSMenuItem,
-    NSSlider, NSView, NSWindow, NSWindowStyleMask,
+    NSPopUpButton, NSSlider, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVMediaTypeAudio, AVMediaTypeVideo, AVCaptureDevice,
@@ -67,6 +67,19 @@ fn with_state<R>(f: impl FnOnce(&mut UiState) -> R) -> Option<R> {
 
 fn target_of(delegate: &AppDelegate) -> &AnyObject {
     unsafe { &*(delegate as *const AppDelegate as *const AnyObject) }
+}
+
+/// Reads the selected index from either an NSPopUpButton (control tag is
+/// always 0; the interesting tag lives on the selected item) or an
+/// NSMenuItem (its own tag).
+fn sender_tag(sender: &AnyObject) -> isize {
+    if sender.class() == NSPopUpButton::class() {
+        let popup: &NSPopUpButton =
+            unsafe { &*(sender as *const AnyObject as *const NSPopUpButton) };
+        popup.selectedTag()
+    } else {
+        unsafe { msg_send![sender, tag] }
+    }
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> objc2_foundation::NSRect {
@@ -650,7 +663,7 @@ define_class!(
 
         #[unsafe(method(sourceChanged:))]
         fn source_changed(&self, sender: &AnyObject) {
-            let tag: isize = unsafe { msg_send![sender, tag] };
+            let tag = sender_tag(sender);
             let target = target_of(self);
             with_state(|state| {
                 if let Some(device) = state.devices.get(tag.max(0) as usize).cloned() {
@@ -661,7 +674,7 @@ define_class!(
 
         #[unsafe(method(formatChanged:))]
         fn format_changed(&self, sender: &AnyObject) {
-            let tag: isize = unsafe { msg_send![sender, tag] };
+            let tag = sender_tag(sender);
             let index = tag.max(0) as usize;
             with_state(|state| {
                 if state.formats.get(index).is_none() {
@@ -698,7 +711,7 @@ define_class!(
 
         #[unsafe(method(audioChanged:))]
         fn audio_changed(&self, sender: &AnyObject) {
-            let tag: isize = unsafe { msg_send![sender, tag] };
+            let tag = sender_tag(sender);
             let target = target_of(self);
             with_state(|state| {
                 if let Some(device) = state.audio_devices.get(tag.max(0) as usize).cloned() {
