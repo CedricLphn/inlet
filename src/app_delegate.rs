@@ -168,6 +168,7 @@ fn install(app: &NSApplication, target: &AnyObject, mtm: MainThreadMarker) {
         )
     };
     window.setTitle(&NSString::from_str("CaptureView"));
+    window.setMinSize(objc2_foundation::NSSize::new(720.0, 420.0));
 
     let content_view = NSView::initWithFrame(
         NSView::alloc(mtm),
@@ -682,6 +683,15 @@ define_class!(
                     .map(|format| (format.width, format.height, format.fps));
                 state.last_frames = 0;
                 state.last_frames_at = Instant::now();
+                for item_index in 0..state.format_menu.numberOfItems() {
+                    if let Some(item) = state.format_menu.itemAtIndex(item_index) {
+                        item.setState(if item_index == index as isize {
+                            objc2_app_kit::NSControlStateValueOn
+                        } else {
+                            objc2_app_kit::NSControlStateValueOff
+                        });
+                    }
+                }
                 save_prefs(state);
             });
         }
