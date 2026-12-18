@@ -57,7 +57,7 @@ impl CaptureEngine {
 
         let frame_count = Arc::new(AtomicU64::new(0));
         let delegate = FrameCounter::new(Arc::clone(&frame_count));
-        let queue = DispatchQueue::new("dev.cedric.captureview.frames", DispatchQueueAttr::SERIAL);
+        let queue = DispatchQueue::new("net.lastsector.inlet.frames", DispatchQueueAttr::SERIAL);
         unsafe {
             output.setSampleBufferDelegate_queue(
                 Some(ProtocolObject::from_ref(&*delegate)),
@@ -363,7 +363,7 @@ struct FrameCounterIvars {
 
 define_class!(
     #[unsafe(super(NSObject))]
-    #[name = "CVFrameCounter"]
+    #[name = "InletFrameCounter"]
     #[ivars = FrameCounterIvars]
     struct FrameCounter;
 

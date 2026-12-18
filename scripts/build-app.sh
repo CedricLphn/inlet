@@ -3,8 +3,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-APP_NAME="CaptureView"
-BIN_NAME="captureview"
+APP_NAME="Inlet"
+BIN_NAME="inlet"
 DIST="dist"
 APP_DIR="$DIST/$APP_NAME.app"
 

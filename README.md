@@ -1,31 +1,33 @@
-# CaptureView
+# Inlet
 
-Un viewer macOS minimaliste pour cartes d'acquisition HDMI UVC — pensé pour la
-**UGREEN 25854 / CM716** (1080p60, audio USB intégré), mais compatible avec
-n'importe quelle carte UVC.
+A minimalist macOS viewer for UVC HDMI capture cards — built for the
+**UGREEN 25854 / CM716** (1080p60, integrated USB audio) but compatible with
+any UVC card.
 
-HDMI in. Une fenêtre. Le son. Rien d'autre.
+HDMI in. One window. Sound. Nothing else.
 
-## Pourquoi
+## Why
 
-OBS, QuickTime ou une app de streaming complet, juste pour regarder le flux
-d'une console ou d'un mini-PC branché en HDMI ? Non merci. CaptureView ouvre
-une fenêtre, affiche l'image en 1080p60 avec le son, et c'est tout.
+OBS, QuickTime, or a full streaming suite just to watch a console or a
+mini-PC over HDMI? No thanks. Inlet opens a window, shows the feed at
+1080p60 with sound, and that's it.
 
-- **Preview GPU directe** via `AVCaptureVideoPreviewLayer` : les frames ne
-  sont jamais copiées dans la mémoire de l'app (~1–4 % de CPU).
-- **Audio dans une session séparée** (AVFoundation) : le son de la carte ne
-  fait pas chuter le framerate vidéo.
-- **UI native AppKit** : menus macOS, sélection de source / format / audio,
-  volume + mute, compteur de fps, hot-plug.
-- **Binaire < 1 Mo**, aucune dépendance lourde (pas de webview, FFmpeg,
-  GStreamer…).
-- **Réglages persistants** : dernière source, format, volume et mute
-  restaurés au lancement.
+- **Direct GPU preview** through `AVCaptureVideoPreviewLayer`: frames are
+  never copied into application memory (~1–4% CPU).
+- **Audio in a separate AVFoundation session**, so the card's sound never
+  drops video frames.
+- **Native AppKit UI**: macOS menus, source / format / audio selection,
+  volume + mute, fps counter, hot-plug.
+- **Dark studio design** (built from the Penpot mockups): rounded video well,
+  floating micro labels, LIVE badge, format/fps pill, monospaced status
+  readout, and WCAG 2.1 AA contrast.
+- **Binary < 1 MB**, no heavy dependencies (no webview, FFmpeg, GStreamer).
+- **Persisted settings**: last source, format, audio input, volume and mute
+  are restored on launch.
 
-## Prérequis
+## Requirements
 
-- macOS 12 ou plus récent
+- macOS 12 or newer
 - Xcode Command Line Tools (`xcode-select --install`)
 - Rust stable (1.85+)
 
@@ -33,63 +35,114 @@ une fenêtre, affiche l'image en 1080p60 avec le son, et c'est tout.
 
 ```bash
 ./scripts/build-app.sh
-open "dist/CaptureView.app"
+open "dist/Inlet.app"
 ```
 
-Ou pour lancer sans bundle (les permissions sont alors attribuées au
-terminal) :
+Or run without the bundle (permissions then attach to the terminal):
 
 ```bash
 cargo run --release
 ```
 
-## Utilisation
+## Usage
 
-1. Brancher la carte d'acquisition en USB (éviter les hubs USB 2.0 si
-   possible), source HDMI connectée.
-2. Au premier lancement, autoriser **Caméra** et **Microphone** dans
-   Réglages Système › Confidentialité & Sécurité.
-3. Choisir la source dans le menu **Source** (ou la popup en bas), le format
-   dans **Format**, l'entrée audio dans **Audio**.
-4. Le volume et le mute sont dans la barre en bas ; `⌘R` rafraîchit les
-   sources, `⌘Q` quitte.
+1. Plug the capture card into USB (avoid USB 2.0 hubs when possible) with an
+   HDMI source connected.
+2. On first launch, allow **Camera** and **Microphone** in
+   System Settings › Privacy & Security.
+3. Pick the source from the **Source** menu (or the bottom popup), the format
+   from **Format**, and the audio input from **Audio**.
+4. Volume and mute live in the bottom bar; `⤢` enters **cinema mode**
+   (`⇧⌘F`, `Esc` to exit), the green button / `⌃⌘F` enters macOS fullscreen;
+   `⌘R` refreshes sources, `⌘Q` quits.
 
-Au branchement/débranchement de la carte, les listes se rafraîchissent
-automatiquement.
+Connecting or disconnecting the card refreshes the lists automatically.
 
-## Dépannage
+## Interface
 
-| Symptôme | Cause probable |
+The window uses a dark studio look tuned for video monitoring:
+
+- a charcoal window with a **16 pt margin** around a rounded, hairlined video
+  well;
+- a `● LIVE` badge in the top-left corner while frames are flowing;
+- a translucent **format / measured-fps pill** in the bottom-right corner so
+  the readout stays legible over any video content — both the badge and the
+  pill auto-hide after two seconds and come back for another two seconds when
+  the mouse moves over the video;
+- a **48 pt control bar** with a 16 pt strip of tracked micro labels
+  (`SOURCE`, `FORMAT`, `AUDIO`, `STATUS`) sitting between the video and the
+  bar;
+- a monospaced status readout: green while live, amber for no signal, red for
+  errors;
+- a centered empty state (icon, title, hint) when no capture device is
+  available or the card is unplugged;
+- a `⤢` **cinema mode** button at the far right of the bar: the window goes
+  borderless on the current screen and shows the capture only — no bar, no
+  HUD, no menu bar, no Dock, no cursor (letterboxed, never cropped). `Esc` or
+  `⇧⌘F` exits and restores the exact previous window;
+- the green button / `⌃⌘F` keeps macOS native fullscreen, with the bar and
+  HUD available as usual. Both presentation modes keep the display awake:
+  the screen saver / display sleep cannot interrupt the viewing.
+
+Controls remain native AppKit widgets (popup buttons, button, slider), so
+keyboard focus rings, VoiceOver labels and dark-mode rendering keep working.
+Below a 960 pt window width the status readout moves into the window title to
+avoid crowding the bar.
+
+## Accessibility
+
+The theme targets WCAG 2.1 AA:
+
+- body text `#E8EAED` on `#1C1D21` = **13.97:1**;
+- micro labels `#80868B` on `#121317` = **5.04:1**;
+- live status `#30D158` = **9.18:1**, warning `#FF9F0A` = **9.03:1**;
+- native focus rings and VoiceOver labels on every control;
+- 32 pt minimum control targets, text never below 10 pt;
+- state is never conveyed by color alone (`LIVE` = dot + text, no signal =
+  icon + text).
+
+## Troubleshooting
+
+| Symptom | Likely cause |
 |---|---|
-| Image bloquée à 30 fps (ou 480p) | Carte derrière un hub/adaptateur : la carte est en USB 2.0 et doit compresser. Brancher directement. |
-| `No signal` alors que la source est allumée | Source protégée HDCP (PS5 : désactiver HDCP), câble HDMI, ou résolution d'entrée > 4K30. |
-| Preview noire, aucune frame | Autorisation Caméra refusée, ou carte déjà utilisée par OBS/QuickTime. |
-| Pas de son | Sélectionner la bonne entrée dans le menu **Audio** ; vérifier que la source HDMI émet du PCM. |
-| L'app ne trouve aucune carte | Vérifier `CAPTUREVIEW_LIST=1 ./target/release/captureview` (liste devices + formats) et les permissions. |
+| Stuck at 30 fps (or 480p) | Card behind a hub/adapter: it negotiated USB 2.0 and has to compress. Plug it in directly. |
+| `No signal` while the source is on | HDCP-protected source (PS5: disable HDCP), bad HDMI cable, or input resolution above 4K30. |
+| Black preview, no frames | Camera permission denied, or the card is already in use by OBS/QuickTime. |
+| No sound | Pick the right input in the **Audio** menu; make sure the HDMI source outputs PCM. |
+| No card found | Run `INLET_LIST=1 ./target/release/inlet` (lists devices + formats) and check permissions. |
 
 ## Architecture
 
 ```
 src/
-├── app_delegate.rs   # cycle de vie app, menus, actions, état UI, hot-plug
-├── capture.rs        # AVCaptureSession vidéo, énumération devices/formats, fps
-├── audio.rs          # session audio séparée + AVCaptureAudioPreviewOutput
-├── controls.rs       # barre de contrôle native (popups, slider, statut)
-├── model.rs          # types partagés, sélection du meilleur format
-├── prefs.rs          # NSUserDefaults (source/format/volume/mute)
-└── preview_view.rs   # attachement de la preview layer à la NSView
+├── app_delegate.rs   # app lifecycle, menus, actions, UI state, cinema mode, hot-plug, status tick
+├── capture.rs        # AVCaptureSession video, device/format enumeration, fps
+├── audio.rs          # separate audio session + AVCaptureAudioPreviewOutput
+├── controls.rs       # native bottom bar (popups, mute, slider, micro labels, status)
+├── overlay.rs        # LIVE badge, format pill, centered empty state over the preview
+├── theme.rs          # dark palette, fonts and CALayer helpers (mirrors the Penpot design)
+├── model.rs          # shared types, best-format selection, bar geometry
+├── prefs.rs          # NSUserDefaults (source/format/audio/volume/mute)
+└── preview_view.rs   # attaches the preview layer to the NSView
 ```
 
-La vidéo passe par `AVCaptureVideoPreviewLayer` : zéro copie en mémoire
-applicative. Un `AVCaptureVideoDataOutput` léger ne sert qu'à compter les
-frames (statut « No signal » et fps). L'audio utilise sa propre
-`AVCaptureSession` avec `AVCaptureAudioPreviewOutput`, routée vers la sortie
-système par défaut.
+Video goes through `AVCaptureVideoPreviewLayer`: zero copies into application
+memory. A lightweight `AVCaptureVideoDataOutput` only counts frames (for the
+`No signal` state and the fps readout). Audio uses its own
+`AVCaptureSession` with `AVCaptureAudioPreviewOutput`, routed to the default
+system output.
 
-## Variables d'environnement de diagnostic
+## Diagnostic environment variables
 
 ```bash
-CAPTUREVIEW_LIST=1 cargo run --release            # liste devices vidéo/audio + formats
-CAPTUREVIEW_DEVICE=USB cargo run --release        # force une source au démarrage
-CAPTUREVIEW_AUDIO_TEST=<audio-device-id> ...      # teste une session audio (mute)
+INLET_LIST=1 cargo run --release            # list video/audio devices + formats
+INLET_DEVICE=USB cargo run --release        # force a source at startup
+INLET_AUDIO_TEST=<audio-device-id> ...      # open one muted audio session
 ```
+
+## Project docs
+
+- `AGENTS.md` — commands, architecture notes and gotchas for contributors.
+- `docs/superpowers/plans/2026-12-02-inlet.md` — implementation plan.
+- The UI design lives in Penpot (dark studio boards: live, no signal, open
+  source menu, keyboard focus, accessibility guide, spec annotations).

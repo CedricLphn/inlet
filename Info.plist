@@ -5,15 +5,15 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>captureview</string>
+    <string>inlet</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.cedric.captureview</string>
+    <string>net.lastsector.inlet</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>CaptureView</string>
+    <string>Inlet</string>
     <key>CFBundleDisplayName</key>
-    <string>CaptureView</string>
+    <string>Inlet</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -27,8 +27,8 @@
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSCameraUsageDescription</key>
-    <string>CaptureView lit le flux vidéo de votre carte d'acquisition HDMI.</string>
+    <string>Inlet reads the video feed from your HDMI capture card.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>CaptureView lit l'audio de votre carte d'acquisition HDMI.</string>
+    <string>Inlet reads the audio from your HDMI capture card.</string>
 </dict>
 </plist>
